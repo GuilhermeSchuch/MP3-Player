@@ -44,7 +44,9 @@ let isShuffle = false;
 let currentLanguage = "pt";
 let playlistDocument = playlistModel.createEmptyDocument();
 let activePlaylistSongs = [];
-const importedFilesByPath = new Map();
+const songRows = new Map();
+let playingRow = null;
+let lyricsPending = false;
 
 const translations = {
   en: {
@@ -130,8 +132,10 @@ function showLyricsStatus(key) {
 }
 
 function syncLyrics() {
-  if (!showingLyrics || !timedLines.length) return;
+  if (document.hidden || !showingLyrics || !timedLines.length) return;
   const time = getCurrentAudio()?.currentTime;
+  if (time >= (timedLines[highlightedLine]?.time ?? 0) &&
+      time < (timedLines[highlightedLine + 1]?.time ?? Infinity)) return;
   const next = timedLines.findLastIndex(line => line.time <= time);
   if (next === highlightedLine) return;
   lyricsLines.children[highlightedLine]?.classList.remove("activeLyric");
@@ -147,7 +151,8 @@ function syncLyrics() {
 
 async function refreshLyrics() {
   const request = ++lyricsRequest;
-  if (!showingLyrics) return;
+  lyricsPending = showingLyrics && document.hidden;
+  if (!showingLyrics || lyricsPending) return;
   timedLines = [];
   highlightedLine = -1;
   lyricsLines.replaceChildren();
@@ -361,29 +366,28 @@ function syncSongGainControl() {
   songGain.value = gain;
   songGainValue.textContent = formatSongGain(gain);
 
-  if (audioObj.gainNode) {
-    audioObj.gainNode.gain.value = dbToLinear(gain);
+  applySongGain(gain);
+}
+
+function applySongGain(gain) {
+  const audio = getCurrentAudio();
+  if (!audio) return;
+  // At unity gain, native playback needs no Web Audio processing.
+  if (!audioObj.gainNode) {
+    if (gain === 0) return;
+    const context = audioObj.audioContext ??= new AudioContext();
+    audioObj.mediaSource = context.createMediaElementSource(audio);
+    audioObj.gainNode = context.createGain();
+    audioObj.mediaSource.connect(audioObj.gainNode);
+    audioObj.gainNode.connect(context.destination);
+    if (isPaused) context.suspend();
   }
+  audioObj.gainNode.gain.value = dbToLinear(gain);
 }
 
-async function refreshSongGains() {
-  const settings = await configObj.getUserSettings();
-  audioObj.songGains = getSongGains(settings);
-  syncSongGainControl();
-}
-
-async function saveSongGain(songName, gain) {
-  const savedSettings = await configObj.getUserSettings();
-  const songGains = getSongGains(savedSettings);
-  songGains[songName] = gain;
-  audioObj.songGains = songGains;
-
-  const settings = normalizeSettings(savedSettings);
-  settings.forEach((setting) => {
-    setting.text = getSettingLabel(setting.name);
-  });
-
-  await configObj.saveUserSettings(buildPersistedSettings(settings, songGains));
+function saveSongGain(songName, gain) {
+  audioObj.songGains[songName] = gain;
+  return configObj.saveUserSettings();
 }
 
 function applyLanguage(language) {
@@ -399,7 +403,7 @@ function applyLanguage(language) {
 }
 
 const audioObj = {
-  audioElements: [],
+  audio: null,
   audioFiles: [],
   indexBySongId: {},
   volume: .5,
@@ -412,20 +416,15 @@ const audioObj = {
 const configObj = {
   isSettingsShown: false,
   settingsElement: null,
-  getUserSettings: async () => {
-    const config = await window.electronAPI.loadConfig();
-    return config;
+  settings: [],
+  saveUserSettings() {
+    return window.electronAPI.saveConfig(buildPersistedSettings(this.settings, audioObj.songGains));
   },
-  saveUserSettings: async (newConfig) => {
-    await window.electronAPI.saveConfig(newConfig);
-  },
-  createElement: async () => {
-    if (!configObj.settingsElement) {
-      const userSettings = await configObj.getUserSettings();
-      configObj.settingsElement = buildSettingsElement(userSettings);
+  createElement() {
+    if (!this.settingsElement) {
+      this.settingsElement = buildSettingsElement(this.settings);
     }
-
-    return configObj.settingsElement;
+    return this.settingsElement;
   }
 };
 
@@ -502,6 +501,8 @@ function createMissingSongRow(song) {
 
 function renderPlaylistRows(songRecords) {
   playlist.replaceChildren();
+  songRows.clear();
+  playingRow = null;
 
   songRecords.forEach((song) => {
     if (!song.exists) {
@@ -513,6 +514,8 @@ function renderPlaylistRows(songRecords) {
     row.classList.add("song");
     row.dataset.songId = song.id;
     row.dataset.playable = "true";
+    songRows.set(song.id, row);
+    if (playedSongIds.has(song.id)) row.classList.add("songPlayed");
     row.textContent = song.name.replace(".mp3", "");
     playlist.appendChild(row);
   });
@@ -521,14 +524,20 @@ function renderPlaylistRows(songRecords) {
 }
 
 function syncSongRowStates() {
-  const currentSongId = getCurrentAudio() ? audioObj.audioFiles[currentAudioIndex]?.id : null;
-  for (const row of playlist.children) {
-    if (row.dataset.playable !== "true") continue;
-    const { songId } = row.dataset;
-    const isCurrent = songId === currentSongId;
-    row.classList.toggle("songPlaying", isCurrent);
-    row.classList.toggle("songPlayed", !isCurrent && playedSongIds.has(songId));
+  if (playingRow) {
+    playingRow.classList.remove("songPlaying");
+    playingRow.classList.toggle("songPlayed", playedSongIds.has(playingRow.dataset.songId));
   }
+  playingRow = getCurrentAudio() && getSongRow(audioObj.audioFiles[currentAudioIndex].id);
+  if (playingRow) {
+    playingRow.classList.remove("songPlayed");
+    playingRow.classList.add("songPlaying");
+  }
+}
+
+function resetPlayedSongs() {
+  for (const id of playedSongIds) getSongRow(id)?.classList.remove("songPlayed");
+  playedSongIds.clear();
 }
 
 function setPlaybackControlsEnabled(enabled) {
@@ -537,7 +546,7 @@ function setPlaybackControlsEnabled(enabled) {
 }
 
 function getSongRow(songId) {
-  return Array.from(playlist.children).find((row) => row.dataset.songId === songId) || null;
+  return songRows.get(songId);
 }
 
 function scrollToCurrentSong() {
@@ -574,11 +583,7 @@ async function loadActivePlaylist() {
     return;
   }
 
-  const inspectedSongs = await window.electronAPI.inspectPlaylistSongs(activePlaylist.songs);
-  activePlaylistSongs = inspectedSongs.map((song) => ({
-    ...song,
-    file: importedFilesByPath.get(playlistModel.normalizePath(song.path)) || null,
-  }));
+  activePlaylistSongs = await window.electronAPI.inspectPlaylistSongs(activePlaylist.songs);
   const playbackQueue = playlistModel.buildPlaybackQueue(activePlaylistSongs);
   audioObj.audioFiles = playbackQueue.songs;
   audioObj.indexBySongId = playbackQueue.indexBySongId;
@@ -615,7 +620,6 @@ async function handlePlaylistImport(files) {
 
   const songs = selectedFiles.map((file) => {
     const path = window.electronAPI.getFilePath(file);
-    importedFilesByPath.set(playlistModel.normalizePath(path), file);
     return { id: createRecordId("song"), name: file.name, path };
   });
 
@@ -693,7 +697,6 @@ async function locateSong(songId) {
     }
 
     const path = window.electronAPI.getFilePath(file);
-    importedFilesByPath.set(playlistModel.normalizePath(path), file);
     playlistDocument = playlistModel.replaceSongPath(
       playlistDocument,
       activePlaylist.id,
@@ -793,7 +796,7 @@ async function handleSettingChange(event) {
   const settingElement = event.target.closest("[data-setting-name]");
   if (!settingElement) return;
 
-  const settings = normalizeSettings(await configObj.getUserSettings());
+  const settings = configObj.settings;
 
   if (settingElement.dataset.settingName === "language") {
     const language = settingElement.value === "en" ? "en" : "pt";
@@ -810,10 +813,8 @@ async function handleSettingChange(event) {
     setting.text = getSettingLabel(setting.name);
   });
 
-  await configObj.saveUserSettings(
-    buildPersistedSettings(settings, getSongGains(await configObj.getUserSettings()))
-  );
-  await parseConfigs();
+  isShuffle = settings.find(setting => setting.name === "shuffle").value;
+  await configObj.saveUserSettings();
   applyLanguage(currentLanguage);
 
   if (configObj.settingsElement) {
@@ -825,7 +826,12 @@ async function handleSettingChange(event) {
 }
 
 // Listeners
-document.addEventListener("visibilitychange", scrollToCurrentSong);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (lyricsPending) refreshLyrics();
+  updateProgressBar();
+  scrollToCurrentSong();
+});
 
 document.addEventListener("keydown", (e) => {
   if(audioObj.audioFiles.length > 0) {
@@ -835,7 +841,7 @@ document.addEventListener("keydown", (e) => {
         break;
   
       case 84:
-        if(currentAudioIndex === 0 && progressBar.value === 0) {
+        if(!getCurrentAudio()) {
           playCurrentSong();
         }
         else {
@@ -924,9 +930,7 @@ songGain.addEventListener("input", (e) => {
   const gain = Number(e.target.value);
   songGainValue.textContent = formatSongGain(gain);
 
-  if (audioObj.gainNode) {
-    audioObj.gainNode.gain.value = dbToLinear(gain);
-  }
+  applySongGain(gain);
 });
 
 songGain.addEventListener("change", async (e) => {
@@ -975,94 +979,54 @@ progressBar.addEventListener('click', (e) => {
 });
 
 function playPreviousSong() {
-  if (audioObj.audioFiles.length === 0) return;
-  pauseCurrentSong();
-
-  currentAudioIndex--; 
-  
-  if(currentAudioIndex < 0) {
-    currentAudioIndex = audioObj.audioFiles.length - 1;
-  } 
-
-  playSongsBtn.style.display = "none";
-  togglePauseBtn.style.display = "flex";
-  togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>"
-
+  const count = audioObj.audioFiles.length;
+  if (!count) return;
+  currentAudioIndex = (currentAudioIndex + count - 1) % count;
   playCurrentSong({ chooseShuffle: false });
 }
 
 function playIncomingSong() {
-  if (audioObj.audioFiles.length === 0) return;
-  pauseCurrentSong();
-  
-  const startsNewRun = !isShuffle && currentAudioIndex === audioObj.audioFiles.length - 1;
-  if(currentAudioIndex === audioObj.audioFiles.length - 1) {
-    currentAudioIndex = 0;
-  }
-  else {
-    currentAudioIndex++;
-  }
-
-  playSongsBtn.style.display = "none";
-  togglePauseBtn.style.display = "flex";
-  togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>"
-  
-  playCurrentSong({ chooseShuffle: isShuffle, startsNewRun });
+  if (!audioObj.audioFiles.length) return;
+  currentAudioIndex = (currentAudioIndex + 1) % audioObj.audioFiles.length;
+  if (!isShuffle && currentAudioIndex === 0) resetPlayedSongs();
+  playCurrentSong();
 }
 
-async function playCurrentSong({ chooseShuffle = isShuffle, startsNewRun = false } = {}) {
-  await refreshSongGains();
-  if (audioObj.audioFiles.length === 0) return;
+function startAudio(audio) {
+  isPaused = false;
+  if (audioObj.gainNode) audioObj.audioContext.resume();
+  audio.play()?.catch(error => {
+    // A second skip or pause can interrupt play() before decoding begins.
+    if (error.name !== "AbortError") console.error("Unable to play song", error);
+  });
+  playSongsBtn.style.display = "none";
+  togglePauseBtn.style.display = "flex";
+  togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>";
+}
 
-  if (startsNewRun) playedSongIds.clear();
-  if(chooseShuffle && isShuffle) {
-    currentAudioIndex = chooseShuffledSongIndex();
-  }
-  
-  const currentSong = audioObj.audioFiles[currentAudioIndex];
-  const currentAudio = mountSongElement(currentSong);
+function playCurrentSong({ chooseShuffle = isShuffle } = {}) {
+  if (!audioObj.audioFiles.length) return;
+  if (chooseShuffle) currentAudioIndex = chooseShuffledSongIndex();
 
-  if(currentAudio) {
-    currentAudio.currentTime = 0;
-    currentAudio.volume = audioObj.volume;
-    audioObj.audioContext?.resume();
-    setMediaSessionIdentity(currentSong);
-    syncSongGainControl();
-    progressBar.value = 0;
-    isPaused = false;
-
-    currentAudio.play();
-    refreshLyrics();
-    currentAudio.addEventListener("loadedmetadata", () => {
-      if (currentAudio !== getCurrentAudio()) return;
-      refreshLyrics();
-      updateDiscordPresence(currentSong, isPaused, currentAudio);
-    });
-    currentAudio.addEventListener("seeked", syncLyrics);
-    updateDiscordPresence(currentSong, false, currentAudio);
-
-    playedSongIds.add(currentSong.id);
-    syncSongRowStates();
-    scrollToCurrentSong();
-    
-    playSongsBtn.style.display = "none";
-    togglePauseBtn.style.display = "flex";
-    togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>";
-
-    currentAudio.removeEventListener('timeupdate', updateProgressBar);
-    currentAudio.addEventListener('timeupdate', updateProgressBar);
-    currentAudio.addEventListener('ended', () => {
-      playIncomingSong();
-    });
-  }
+  const song = audioObj.audioFiles[currentAudioIndex];
+  const audio = mountSongElement(song);
+  setMediaSessionIdentity(song);
+  syncSongGainControl();
+  progressBar.value = 0;
+  startAudio(audio);
+  refreshLyrics();
+  playedSongIds.add(song.id);
+  syncSongRowStates();
+  scrollToCurrentSong();
 }
 
 function updateProgressBar() {
+  if (document.hidden) return;
   syncLyrics();
   const currentAudio = getCurrentAudio();
   const progress = (currentAudio?.currentTime / currentAudio?.duration) * 100;
 
-  if(progress) progressBar.value = progress;
+  if (Number.isFinite(progress)) progressBar.value = progress;
 }
 
 function pauseCurrentSong({ updatePresence = true } = {}) {
@@ -1070,6 +1034,7 @@ function pauseCurrentSong({ updatePresence = true } = {}) {
 
   if(currentAudio) {
     currentAudio.pause();
+    audioObj.audioContext?.suspend();
     isPaused = true;
     if (updatePresence) {
       updateDiscordPresence(audioObj.audioFiles[currentAudioIndex], true);
@@ -1080,29 +1045,19 @@ function pauseCurrentSong({ updatePresence = true } = {}) {
 function togglePause() {
   const currentAudio = getCurrentAudio();
 
-  if(currentAudio) {
-    if(isPaused) {
-      currentAudio.play();
-      isPaused = false;
-      updateDiscordPresence(audioObj.audioFiles[currentAudioIndex]);
-
-      playSongsBtn.style.display = "none";
-      togglePauseBtn.style.display = "flex"
-      togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>"
-    }
-    else {
-      currentAudio.pause();
-      isPaused = true;
-      updateDiscordPresence(audioObj.audioFiles[currentAudioIndex], true);
-
-      togglePauseBtn.innerHTML = "<img src='./assets/play.ico' alt='PLAY' width='20'>"
-    }
+  if (!currentAudio) return;
+  if (isPaused) {
+    startAudio(currentAudio);
+    updateDiscordPresence(audioObj.audioFiles[currentAudioIndex]);
+  } else {
+    pauseCurrentSong();
+    togglePauseBtn.innerHTML = "<img src='./assets/play.ico' alt='PLAY' width='20'>";
   }
 }
 
-async function toggleSettings() {
+function toggleSettings() {
   if (showingLyrics) setLyricsView(false);
-  const settings = await configObj.createElement();
+  const settings = configObj.createElement();
 
   if(configObj.isSettingsShown) {
     configObj.isSettingsShown = false;
@@ -1116,8 +1071,6 @@ async function toggleSettings() {
     })
 
     scrollToCurrentSong();
-
-    await parseConfigs();
   }
   else {
     configObj.isSettingsShown = true;
@@ -1136,11 +1089,6 @@ function playSongAtIndex(index) {
   if (!audioObj.audioFiles[index]) return;
   if (currentAudioIndex === index && getCurrentAudio()) return;
 
-  playSongsBtn.style.display = "none";
-  togglePauseBtn.style.display = "flex";
-  togglePauseBtn.innerHTML = "<img src='./assets/pause.ico' alt='PAUSE' width='20'>"
-  
-  pauseCurrentSong();
   currentAudioIndex = index;
   playCurrentSong({ chooseShuffle: false });
 }
@@ -1175,64 +1123,43 @@ function handleVolume(code) {
 }
 
 function mountSongElement(song) {
-  if(audioObj.audioElements.length > 0) {
-    dismountSongsElement();
-  }
-
-  if(song?.file || song?.url) {
-    const audio = document.createElement('audio');
-    audio.setAttribute("data-id", currentAudioIndex)
-    audio.controls = true;
-
-    const source = document.createElement('source');
-    source.src = song.file ? URL.createObjectURL(song.file) : song.url;
-    audio.appendChild(source);
-
-    if (!audioObj.audioContext) {
-      audioObj.audioContext = new AudioContext();
-    }
-
-    audioObj.mediaSource = audioObj.audioContext.createMediaElementSource(audio);
-    audioObj.gainNode = audioObj.audioContext.createGain();
-    audioObj.gainNode.gain.value = dbToLinear(getSongGain(song.name));
-    audioObj.mediaSource.connect(audioObj.gainNode);
-    audioObj.gainNode.connect(audioObj.audioContext.destination);
-
-    audioObj.audioElements.push(audio);
-
-    const listItem = document.createElement('li');
+  if (!audioObj.audio) {
+    const audio = document.createElement("audio");
+    audioObj.audio = audio;
+    audio.addEventListener("loadedmetadata", () => {
+      if (audio !== getCurrentAudio()) return;
+      refreshLyrics();
+      updateDiscordPresence(audioObj.audioFiles[currentAudioIndex], isPaused, audio);
+    });
+    audio.addEventListener("seeked", syncLyrics);
+    audio.addEventListener("timeupdate", updateProgressBar);
+    audio.addEventListener("ended", () => {
+      if (audio === getCurrentAudio()) playIncomingSong();
+    });
+    const listItem = document.createElement("li");
     listItem.appendChild(audio);
     audioList.appendChild(listItem);
-
-    return audio;    
+    audio.volume = audioObj.volume;
   }
+  audioObj.audio.src = song.url;
+  return audioObj.audio;
 }
 
 function dismountSongsElement() {
+  const audio = audioObj.audio;
+  if (!audio) return;
+  audioObj.audio = null;
+  audio.removeAttribute("src");
+  audio.load();
   audioObj.mediaSource?.disconnect();
   audioObj.gainNode?.disconnect();
-  audioObj.audioElements = [];
   audioObj.mediaSource = null;
   audioObj.gainNode = null;
-
-  Array.from(audioList.children).forEach((li) => {
-    li.remove();
-  })
+  audioList.replaceChildren();
 }
 
 function getCurrentAudio() {
-  const audio = document.querySelector(`[data-id="${currentAudioIndex}"]`);
-  return audio;
-}
-
-async function parseConfigs() {
-  const settings = normalizeSettings(await configObj.getUserSettings());
-
-  const shuffleConfig = settings.find((setting) => setting.name === "shuffle");
-
-  isShuffle = shuffleConfig.value;
-
-  return [shuffleConfig]
+  return audioObj.audio;
 }
 
 function chooseShuffledSongIndex() {
@@ -1246,7 +1173,7 @@ function chooseShuffledSongIndex() {
   if (availableIndexes.length > 0) {
     return availableIndexes[Math.floor(Math.random() * availableIndexes.length)];
   }
-  playedSongIds.clear();
+  resetPlayedSongs();
   return Math.floor(Math.random() * audioObj.audioFiles.length);
 }
 
@@ -1261,12 +1188,14 @@ function forwardOrBackSong(newTime) {
 }
 
 async function initializeApp() {
-  const settings = await configObj.getUserSettings();
+  const settings = await window.electronAPI.loadConfig();
   const savedVolume = Array.isArray(settings) && settings.find(entry => entry.name === "volume")?.value;
   applyVolume(Number.isFinite(savedVolume) && savedVolume >= 0 && savedVolume <= 1 ? savedVolume : 0.5);
   applyLanguage(getLanguage(settings));
 
-  await parseConfigs();
+  configObj.settings = normalizeSettings(settings);
+  isShuffle = configObj.settings.find(setting => setting.name === "shuffle").value;
+  audioObj.songGains = getSongGains(settings);
   await loadPlaylistDocument();
 }
 

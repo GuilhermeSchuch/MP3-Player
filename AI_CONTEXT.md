@@ -4,7 +4,7 @@ This file is the working context for AI agents modifying this repository. Treat 
 
 ## Handoff status
 
-EchoDeck 3.3.0 adds automatic lyrics lookup. EchoDeck 3.4.0 also restores the last master volume, including mute, from the numeric volume entry in config.json. The package, lockfile, and visible footer report **3.6.3**.
+EchoDeck 3.3.0 adds automatic lyrics lookup. EchoDeck 3.4.0 also restores the last master volume, including mute, from the numeric volume entry in config.json. The package, lockfile, and visible footer report **3.6.4**.
 
 Recent delivered behavior includes saved window position, working Play on startup, smooth active-song scrolling, played-song fading with per-run reset, and borderless keyboard focus on buttons and the volume slider.
 
@@ -216,7 +216,7 @@ window.electronAPI.getFilePath(file)
 }
 ```
 
-Only existing files receive a file URL. The renderer uses a newly imported `File` object for the current session when available, and the inspected `url` for restored songs.
+Only existing files receive a file URL. The renderer uses the inspected `url` for both imported and restored songs, so it can release the selected files after import.
 
 ## Playlist and playback model
 
@@ -291,12 +291,9 @@ Translations live in the `translations` object in `renderer.js`. Static labels u
 
 ### Gain and audio
 
-`mountSongElement(song)` accepts either:
+`mountSongElement(song)` reuses one audio element and its listeners until the playlist changes. The renderer caches settings and gain values at startup and updates them on edits. A hidden window defers lyrics lookups for new tracks and resumes progress and highlighting from the playback clock when shown.
 
-- An imported runtime record with `song.file`, using `URL.createObjectURL(song.file)`.
-- A restored record with `song.url`, using the file URL returned by the main process.
-
-The Web Audio graph is `HTMLAudioElement -> MediaElementSource -> GainNode -> AudioContext.destination`. Gain values are dB values from `-12` to `+12` in `0.5` dB steps and are converted with `dbToLinear()` before being applied. `saveSongGain()` persists the value under the song filename.
+Audio plays directly until a nonzero gain is needed. The graph is then reused for the playlist and suspended on pause. The Web Audio graph is `HTMLAudioElement -> MediaElementSource -> GainNode -> AudioContext.destination`. Gain values are dB values from `-12` to `+12` in `0.5` dB steps and are converted with `dbToLinear()` before being applied. `saveSongGain()` persists the value under the song filename.
 
 `setMediaSessionIdentity(song)` sets the song title, EchoDeck artist, and active playlist album in Media Session metadata. The HTML title, Electron app name, and Windows app ID also identify EchoDeck.
 

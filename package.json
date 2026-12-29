@@ -1,7 +1,7 @@
 {
   "name": "mp3-player",
   "productName": "EchoDeck",
-  "version": "3.6.3",
+  "version": "3.6.4",
   "description": "EchoDeck local music player",
   "main": "main.js",
   "icon": "favicon.ico",
@@ -35,6 +35,21 @@
   "build": {
     "appId": "com.guilherme-schuch.echodeck",
     "productName": "EchoDeck",
+    "compression": "maximum",
+    "electronLanguages": ["en-US", "en-GB", "pt-BR", "pt-PT"],
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "favicon.ico",
+      ".env",
+      "src/index.html",
+      "src/css/**",
+      "src/js/*.js",
+      "src/fonts/**",
+      "src/assets/*.ico",
+      "src/assets/echodeck-logo.png"
+    ],
     "directories": {
       "output": "out/installer"
     },

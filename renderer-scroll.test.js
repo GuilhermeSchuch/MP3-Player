@@ -30,7 +30,6 @@ function loadRendererScrollHelper() {
   const document = {
     documentElement: {},
     querySelector(selector) {
-      if (selector === '[data-id="0"]') return createElement();
       if (!elements.has(selector)) elements.set(selector, createElement());
       return elements.get(selector);
     },
@@ -52,7 +51,7 @@ function loadRendererScrollHelper() {
     globalThis.__scrollTest = {
       scrollToCurrentSong,
       audioObj,
-      playlist,
+      songRows,
       setCurrentAudioIndex(index) { currentAudioIndex = index; },
     };
   `;
@@ -71,7 +70,8 @@ test("scrolls the currently playing song to the top of the playlist", () => {
 
   renderer.audioObj.audioFiles = [{ id: "active-song" }];
   renderer.setCurrentAudioIndex(0);
-  renderer.playlist.children = [activeRow];
+  renderer.audioObj.audio = createElement();
+  renderer.songRows.set("active-song", activeRow);
   renderer.scrollToCurrentSong();
 
   assert.equal(scrollRequests.length, 1);

@@ -3,7 +3,6 @@ const { app, BrowserWindow, globalShortcut, ipcMain, screen } = require('electro
 const fs = require("node:fs");
 const path = require("node:path");
 const playlistStorage = require("./src/js/playlist-storage");
-const { lookupLyrics } = require("./src/js/lyrics");
 const { buildActivity, createDiscordPresence } = require("./src/js/discord-presence");
 
 const appName = "EchoDeck";
@@ -104,6 +103,7 @@ ipcMain.handle("lookup-lyrics", (_event, songId, duration) => {
   if (!song || path.extname(song.path).toLowerCase() !== ".mp3" || !Number.isFinite(duration) || duration <= 0) {
     return { kind: "missing" };
   }
+  const { lookupLyrics } = require("./src/js/lyrics");
   return lookupLyrics(song.path, duration, path.join(configuredUserDataPath, "lyrics-cache"));
 });
 

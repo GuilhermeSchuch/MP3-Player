@@ -9,11 +9,12 @@ const rendererPath = path.join(__dirname, "../src/js/renderer.js");
 const source = fs.readFileSync(rendererPath, "utf8")
   .replace(/\ninitializeApp\(\);\s*$/, "\nappReady = initializeApp();");
 
-async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volumeStore = {} } = {}) {
+async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volumeStore = {}, gains = {} } = {}) {
   const plays = [];
   const scrolledSongs = [];
   const buttons = new Map();
   const listeners = new Map();
+  let configReads = 0;
   let currentAudio = null;
   let toggleLyricsShortcut;
 
@@ -41,7 +42,7 @@ async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volu
       scrollIntoView() { if (this.dataset.songId) scrolledSongs.push(this.dataset.songId); },
       ...(tag === "audio" && {
         duration: 180,
-        play() { plays.push(this.children[0].src); },
+        play() { plays.push(this.src); },
         pause() {},
       }),
     };
@@ -57,14 +58,11 @@ async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volu
     document: {
       documentElement: {},
       querySelector(selector) {
-        if (selector.startsWith("[data-id=")) {
-          return selector === `[data-id="${currentAudio?.["data-id"]}"]` ? currentAudio : null;
-        }
         if (!buttons.has(selector)) buttons.set(selector, createElement());
         return buttons.get(selector);
       },
       querySelectorAll: (selector) => selector === "li" ? buttons.get("#playlist").children : [],
-      addEventListener(event, listener) { listeners.set(this, { [event]: listener }); },
+      addEventListener(event, listener) { listeners.set(this, { ...listeners.get(this), [event]: listener }); },
       createElement(tag) {
         const element = createElement(tag);
         if (tag === "audio") currentAudio = element;
@@ -74,7 +72,10 @@ async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volu
     window: { matchMedia: () => ({ matches: false }), electronAPI: {
       lookupLyrics,
       onToggleLyricsView(callback) { toggleLyricsShortcut = callback; },
-      loadConfig: async () => [{ name: "shuffle", value: shuffle }, { name: "volume", value: volumeStore.value }],
+      loadConfig: async () => {
+        configReads++;
+        return [{ name: "shuffle", value: shuffle }, { name: "volume", value: volumeStore.value }, { name: "songGains", value: gains }];
+      },
       saveVolume: async value => { volumeStore.value = value; },
       loadPlaylists: async () => ({
         version: 1,
@@ -95,7 +96,8 @@ async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volu
     AudioContext: class {
       createMediaElementSource() { return { connect() {}, disconnect() {} }; }
       createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
-      resume() {}
+      resume() { this.state = "running"; }
+      suspend() { this.state = "suspended"; }
     },
   };
 
@@ -113,6 +115,16 @@ async function openPlayer({ shuffle = false, missing = false, lookupLyrics, volu
   }
   return {
     plays,
+    configReads: () => configReads,
+    audio: () => currentAudio,
+    audioState: () => vm.runInNewContext("audioObj", context),
+    progress: buttons.get("#progressBar"),
+    tick: () => dispatch(currentAudio, "timeupdate"),
+    metadata: () => dispatch(currentAudio, "loadedmetadata"),
+    setHidden: hidden => {
+      context.document.hidden = hidden;
+      return dispatch(context.document, "visibilitychange");
+    },
     scrolledSongs,
     toggleLyricsShortcut,
     lyricsView: buttons.get("#lyricsView"),
@@ -187,6 +199,7 @@ test("a late lookup cannot overwrite the next song's plain lyrics", async () => 
   await player.clickPlayback();
   await player.openLyrics();
   await player.endSong();
+  await player.metadata();
   finish({ kind: "plain", text: "First song" });
   await new Promise(setImmediate);
   assert.equal(player.lyricLines.textContent, "Second song");
@@ -261,4 +274,45 @@ test("shuffle scrolls once to the chosen song and catches up after Lyrics closes
   assert.deepEqual(player.scrolledSongs, ["1", "0"]);
   player.toggleLyricsShortcut();
   assert.deepEqual(player.scrolledSongs, ["1", "0", "1"]);
+});
+
+test("track changes reuse the player and settings, enabling Web Audio only when needed", async () => {
+  const player = await openPlayer({ gains: { "Second.mp3": 6 } });
+  await player.clickPlayback();
+  const first = player.audio();
+  assert.equal(player.audioState().audioContext, null);
+  await player.endSong();
+  assert.equal(player.audio(), first);
+  const { gainNode, audioContext } = player.audioState();
+  assert.equal(gainNode.gain.value, Math.pow(10, 6 / 20));
+  await player.clickPlayback();
+  assert.equal(audioContext.state, "suspended");
+  await player.clickPlayback();
+  assert.equal(audioContext.state, "running");
+  await player.endSong();
+  assert.equal(gainNode.gain.value, 1);
+  assert.equal(player.configReads(), 1);
+});
+
+test("hidden playback defers lyrics and catches up to the current song and time on restore", async () => {
+  const requests = [];
+  const player = await openPlayer({ lookupLyrics: async id => {
+    requests.push(id);
+    return { kind: "synced", lines: [{ time: 0, text: "Start" }, { time: 90, text: "Middle" }] };
+  } });
+  await player.clickPlayback();
+  await player.openLyrics();
+  await player.setHidden(true);
+  await player.endSong();
+  await player.metadata();
+  await player.seek(90);
+  await player.tick();
+  assert.deepEqual(requests, ["0"]);
+  assert.equal(player.progress.value, 0);
+  await player.setHidden(false);
+  assert.deepEqual(requests, ["0", "1"]);
+  assert.equal(player.progress.value, 50);
+  assert.ok(player.lyricLines.children[1].classList.has("activeLyric"));
+  player.toggleLyricsShortcut();
+  assert.deepEqual(player.scrolledSongs, ["0", "1"]);
 });
